@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math/rand/v2"
+	"time"
 
 	"github.com/dauletsakanayev-lgtm/graduation-project-1-tpl/internal/gophermart/models"
 	"github.com/jackc/pgerrcode"
@@ -184,44 +186,84 @@ func (r *PostgresRepository) GetBalance(ctx context.Context, userID int64) (*mod
 	}, nil
 }
 
-// CreateWithdrawal проводит списание баллов атомарно в транзакции
+const withdrawalMaxRetries = 3
+
+// CreateWithdrawal проводит списание баллов атомарно в транзакции.
+// При serialization_failure (40001) от SERIALIZABLE-транзакции попытка повторяется.
 func (r *PostgresRepository) CreateWithdrawal(ctx context.Context, userID int64, orderNumber string, sum float64) error {
-	tx, err := r.db.BeginTx(ctx, nil)
+	var lastErr error
+	for attempt := 0; attempt < withdrawalMaxRetries; attempt++ {
+		err := r.createWithdrawalTx(ctx, userID, orderNumber, sum)
+		if err == nil {
+			return nil
+		}
+
+		// бизнес-ошибки и отмены не ретраим
+		if errors.Is(err, models.ErrInsufficientBalance) {
+			return err
+		}
+		if ctx.Err() != nil {
+			return err
+		}
+
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == pgerrcode.SerializationFailure {
+			lastErr = err
+			// случайный бэк-офф, чтобы конкурирующие транзакции не столкнулись повторно
+			jitter := time.Duration(rand.IntN(50)) * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(jitter):
+			}
+			continue
+		}
+
+		return err
+	}
+	return lastErr
+}
+
+func (r *PostgresRepository) createWithdrawalTx(ctx context.Context, userID int64, orderNumber string, sum float64) error {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
 	if err != nil {
-		return nil
+		return err
 	}
 	defer tx.Rollback()
 
-	//проверяем баланс с блокировкой строк
-	var accrued, withdrawn float64
+	// SERIALIZABLE гарантирует изоляцию: конкурентные списания получат
+	// ошибку сериализации и будут повторены выше.
+	var accrual, withdrawn float64
 	err = tx.QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(accrual),0) FROM orders
-			WHERE user_id = $1 AND status = 'PROCESSED'`,
+            WHERE user_id = $1 AND status = 'PROCESSED'`,
 		userID,
-	).Scan(&accrued)
+	).Scan(&accrual)
 	if err != nil {
 		return err
 	}
 
 	err = tx.QueryRowContext(ctx,
-		`SELECT COALESCE(SUM(sum),0) FROM withdrawals WHERE user_id = $1`,
+		`SELECT COALESCE(SUM(sum),0) FROM withdrawals
+            WHERE user_id = $1`,
 		userID,
 	).Scan(&withdrawn)
 	if err != nil {
 		return err
 	}
-	current := accrued - withdrawn
-	if current < sum {
+
+	if accrual-withdrawn < sum {
 		return models.ErrInsufficientBalance
 	}
 
 	_, err = tx.ExecContext(ctx,
-		`INSERT INTO withdrawals (user_id, order_number,sum) VALUES ($1,$2,$3)`,
+		`INSERT INTO withdrawals (user_id, order_number, sum) VALUES ($1, $2, $3)`,
 		userID, orderNumber, sum,
 	)
 	if err != nil {
 		return err
 	}
+
 	return tx.Commit()
 }
 
