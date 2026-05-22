@@ -21,7 +21,7 @@ type Order struct {
 	UserID     int64       `json:"-"`
 	Number     string      `json:"number"`
 	Status     OrderStatus `json:"status"`
-	Accrual    float64     `json:"accrual,omitempty"`
+	Accrual    float64     `json:"accrual,omitzero"`
 	UploadedAt time.Time   `json:"uploaded_at"`
 }
 
